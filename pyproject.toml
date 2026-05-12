@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doebayesopt"
+version = "0.1.13"
+description = "Cost-aware constrained DOE and Bayesian optimization for staged DNA extraction / SPRI cleanup protocols."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+  {name = "Palmer Lab"}
+]
+dependencies = [
+  "numpy>=1.23",
+  "pandas>=1.5",
+  "scipy>=1.10",
+  "scikit-learn>=1.2",
+  "joblib>=1.2",
+  "xarray>=2023.1",
+  "torch>=2.0",
+  "gpytorch>=1.11",
+  "botorch>=0.10",
+  "ipywidgets>=8.0",
+  "jupyterlab-widgets>=3.0",
+  "panel>=1.3",
+  "param>=2.0",
+  "bokeh>=3.2",
+  "holoviews>=1.18",
+  "hvplot>=0.9",
+  "arviz>=0.17",
+  "shap>=0.44",
+]
+
+[project.optional-dependencies]
+ax = ["ax-platform>=0.4"]
+optuna = ["optuna>=3.5"]
+interactive = ["ipywidgets>=8.0", "jupyterlab-widgets>=3.0", "widgetsnbextension>=4.0", "panel>=1.3", "param>=2.0", "bokeh>=3.2", "holoviews>=1.18", "hvplot>=0.9", "arviz>=0.17", "shap>=0.44"]
+dev = ["pytest>=7", "ruff>=0.4", "jupyterlab>=4.0"]
+
+[project.scripts]
+doebayesopt-first96 = "doebayesopt.cli:first96_main"
+doebayesopt-next96 = "doebayesopt.cli:next96_main"
+doebayesopt-panel = "doebayesopt.panel_app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
