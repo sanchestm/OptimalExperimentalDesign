@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doebayesopt"
-version = "0.1.13"
+version = "0.1.14"
 description = "Cost-aware constrained DOE and Bayesian optimization for staged DNA extraction / SPRI cleanup protocols."
 readme = "README.md"
 requires-python = ">=3.10"

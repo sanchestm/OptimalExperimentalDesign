@@ -33,6 +33,58 @@ from .project import DOEProject, GenericCandidateGenerator
 from .utility import expected_outcomes_dataframe
 
 
+def _level_key(value) -> str:
+    """Stable key for hard-to-change levels."""
+    try:
+        f = float(value)
+        if np.isfinite(f):
+            return f"{f:.12g}"
+    except Exception:
+        pass
+    return str(value)
+
+
+def _setup_increment_arrays(project: DOEProject, current_levels: dict[str, set[str]], block: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return valid mask, setup cost increment, and setup time increment for candidate rows.
+
+    A setup increment is charged only when a candidate introduces a hard-to-change
+    level not already present in the partially built batch. `max_unique_per_batch`
+    is enforced as a hard constraint.
+    """
+    n = len(block)
+    valid = np.ones(n, dtype=bool)
+    add_cost = np.zeros(n, dtype=float)
+    add_time = np.zeros(n, dtype=float)
+    for p in project.hard_to_change_parameters:
+        if p.name not in block:
+            continue
+        existing = current_levels.get(p.name, set())
+        vals = block[p.name].map(_level_key).to_numpy(object)
+        is_new = np.array([v not in existing for v in vals], dtype=bool)
+        if p.max_unique_per_batch is not None:
+            valid &= np.array([len(existing | {v}) <= int(p.max_unique_per_batch) for v in vals], dtype=bool)
+        add_cost += is_new.astype(float) * float(p.setup_cost)
+        add_time += is_new.astype(float) * float(p.setup_time)
+    return valid, add_cost, add_time
+
+
+def _add_selected_level(project: DOEProject, current_levels: dict[str, set[str]], row: pd.Series) -> None:
+    for p in project.hard_to_change_parameters:
+        if p.name in row:
+            current_levels.setdefault(p.name, set()).add(_level_key(row[p.name]))
+
+
+def _operational_penalty(project: DOEProject, setup_cost: np.ndarray, setup_time: np.ndarray) -> np.ndarray:
+    """Convert setup burden to a positive penalty for candidate scoring.
+
+    `setup_time_cost_per_min` can be placed in project.metadata if the user wants
+    minutes converted to money-like cost units. Default is 1.0 to make hard-to-
+    change time matter even when no dollar conversion is supplied.
+    """
+    time_cost = float(getattr(project, "metadata", {}).get("setup_time_cost_per_min", 1.0))
+    return setup_cost + time_cost * setup_time
+
+
 def make_project_pipeline(project: DOEProject, degree: int = 1) -> Pipeline:
     numeric = project.numeric_parameter_names
     categorical = project.categorical_parameter_names
@@ -109,6 +161,7 @@ class GenericCostAwareDOptimalDesign(BaseEstimator):
         available = np.ones(n, dtype=bool)
         selected: list[int] = []
         selected_cost = 0.0
+        selected_levels: dict[str, set[str]] = {}
 
         for _ in range(int(self.n_select)):
             idxs = np.flatnonzero(available)
@@ -119,9 +172,15 @@ class GenericCostAwareDOptimalDesign(BaseEstimator):
             Ac = Xc @ Ainv
             denom = 1.0 + np.einsum("ij,ij->i", Ac, Xc)
             valid = denom > 1e-12
+            setup_valid, setup_add_cost, setup_add_time = _setup_increment_arrays(
+                self.project, selected_levels, cand.iloc[idxs]
+            )
+            valid &= setup_valid
+            incremental_penalty = _operational_penalty(self.project, setup_add_cost, setup_add_time)
+            scoring_cost = costs[idxs] + incremental_penalty
 
             if self.max_total_cost is not None:
-                valid &= (selected_cost + costs[idxs]) <= self.max_total_cost
+                valid &= (selected_cost + scoring_cost) <= self.max_total_cost
 
             if not np.any(valid):
                 warnings.warn("No feasible additional design point found.")
@@ -139,7 +198,7 @@ class GenericCostAwareDOptimalDesign(BaseEstimator):
                 i_gain = np.zeros(len(idxs), dtype=float)
 
             score = (self.lambda_D * d_gain + (1.0 - self.lambda_D) * i_gain) / (
-                costs[idxs] ** self.alpha_cost
+                np.maximum(scoring_cost, 1e-8) ** self.alpha_cost
             )
             score[~valid] = -np.inf
             best_local = int(np.argmax(score))
@@ -155,7 +214,8 @@ class GenericCostAwareDOptimalDesign(BaseEstimator):
             Ainv = 0.5 * (Ainv + Ainv.T)  # reduce round-off drift
 
             selected.append(best_idx)
-            selected_cost += float(costs[best_idx])
+            selected_cost += float(scoring_cost[best_local])
+            _add_selected_level(self.project, selected_levels, cand.loc[best_idx])
             available[best_idx] = False
 
         out = cand.loc[selected].copy().reset_index(drop=True)
@@ -164,6 +224,7 @@ class GenericCostAwareDOptimalDesign(BaseEstimator):
         out["sample"] = np.arange(len(out))
         out["batch_role"] = "initial_DOE_candidate"
         out["well"] = make_96_well_positions(len(out), rng=rng)
+        out = GenericCandidateGenerator(self.project).add_batch_cost_time(out)
         out = pd.concat([out, expected_outcomes_dataframe(self.project, out)], axis=1)
         self.design_ = out
         return out
@@ -296,15 +357,28 @@ class GenericCostAwareGPSampler(BaseEstimator):
         acq = ei / (cost ** self.alpha_cost)
         explore = std / (cost ** (0.5 * self.alpha_cost))
         selected, available = [], np.ones(len(pool), dtype=bool)
+        selected_levels: dict[str, set[str]] = {}
 
         def greedy(score, n_pick, use_distance=True):
+            nonlocal available
             for _ in range(n_pick):
                 s = score.copy()
+                idxs = np.flatnonzero(available)
+                if len(idxs) == 0:
+                    break
+                setup_valid, setup_add_cost, setup_add_time = _setup_increment_arrays(
+                    self.project, selected_levels, pool.iloc[idxs]
+                )
                 s[~available] = -np.inf
+                if len(idxs):
+                    penalty = _operational_penalty(self.project, setup_add_cost, setup_add_time)
+                    s[idxs] = s[idxs] / (np.maximum(1.0 + penalty, 1e-8) ** self.alpha_cost)
+                    s[idxs[~setup_valid]] = -np.inf
                 idx = int(np.argmax(s))
                 if not np.isfinite(s[idx]):
                     break
                 selected.append(idx)
+                _add_selected_level(self.project, selected_levels, pool.loc[idx])
                 available[idx] = False
                 if use_distance and self.min_feature_distance > 0:
                     dist = np.linalg.norm(Xpool - Xpool[idx], axis=1)
@@ -319,8 +393,14 @@ class GenericCostAwareGPSampler(BaseEstimator):
             for idx in np.argsort(s)[::-1]:
                 if len(selected) >= int(self.batch_size):
                     break
-                if int(idx) not in selected:
-                    selected.append(int(idx))
+                idx = int(idx)
+                if idx in selected:
+                    continue
+                setup_valid, _, _ = _setup_increment_arrays(self.project, selected_levels, pool.iloc[[idx]])
+                if not bool(setup_valid[0]):
+                    continue
+                selected.append(idx)
+                _add_selected_level(self.project, selected_levels, pool.loc[idx])
         sel = selected[: int(self.batch_size)]
         out = pool.loc[sel].copy().reset_index(drop=True)
         out["batch_role"] = "BO_candidate"
@@ -335,6 +415,7 @@ class GenericCostAwareGPSampler(BaseEstimator):
         out["EI"] = ei[sel]
         out["cost_aware_acquisition"] = acq[sel]
         out["well"] = make_96_well_positions(len(out), rng=rng)
+        out = GenericCandidateGenerator(self.project).add_batch_cost_time(out)
         out = pd.concat([out, expected_outcomes_dataframe(self.project, out)], axis=1)
         self.selection_ = out
         return out

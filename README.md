@@ -209,3 +209,34 @@ The default comparison includes staged linear ridge, staged spline ridge, random
 ## Tutorial
 
 See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a step-by-step guide to the package, ipywidgets app, Panel app, assay-result upload formats, model diagnostics, model export, and symbolic regression display.
+
+
+## Quantized continuous and hard-to-change factors
+
+Some experimental factors are scientifically continuous but operationally awkward to vary per sample. Examples include temperature, incubation time, drying time, homogenization time, centrifuge settings, and magnet time. `doebayesopt` supports this using:
+
+- `kind = "quantized_continuous"`
+- `quantization`, for example `5` °C or `30` seconds
+- optional explicit `values`, for example `37,50,56,65`
+- `hard_to_change = true`
+- `setup_cost` and `setup_time`
+- `max_unique_per_batch`
+
+A quantized continuous parameter is still modeled as numeric, but candidate generation snaps it to valid levels. Hard-to-change factors are handled at the batch level: designs penalize adding a new level and respect `max_unique_per_batch`.
+
+Example parameter row:
+
+```text
+name      kind                  low  high  quantization  hard_to_change  setup_time  max_unique_per_batch
+temp_C    quantized_continuous  25   70    5             true            10          3
+```
+
+Generated batches include additional columns such as:
+
+```text
+estimated_batch_setup_cost
+estimated_batch_setup_time_min
+batch_adjusted_total_cost
+batch_adjusted_time_min
+hard_to_change_summary
+```

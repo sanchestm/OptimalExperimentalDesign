@@ -11,7 +11,7 @@ from scipy.stats import qmc
 import xarray as xr
 
 
-ParamType = Literal["continuous", "integer", "categorical"]
+ParamType = Literal["continuous", "integer", "categorical", "quantized_continuous"]
 BoundaryMode = Literal["flexible", "fixed"]
 
 
@@ -27,24 +27,71 @@ class ParameterSpec:
     expected_optimal: Any | None = None
     cost_per_unit: float = 0.0
     time_per_unit: float = 0.0
+    quantization: float | None = None
+    hard_to_change: bool = False
+    setup_cost: float = 0.0
+    setup_time: float = 0.0
+    max_unique_per_batch: int | None = None
     unit: str = ""
     module: str = "protocol"
     description: str = ""
 
     def validate(self) -> None:
-        if self.kind in {"continuous", "integer"}:
+        if self.kind in {"continuous", "integer", "quantized_continuous"}:
             if self.low is None or self.high is None:
                 raise ValueError(f"{self.name}: numeric parameters need low/high bounds.")
             if self.high < self.low:
                 raise ValueError(f"{self.name}: high must be >= low.")
+        if self.kind == "quantized_continuous" and not self.values and self.quantization is None:
+            raise ValueError(f"{self.name}: quantized_continuous parameters need quantization or allowed values.")
         if self.kind == "categorical" and not self.values:
             raise ValueError(f"{self.name}: categorical parameters need values.")
+        if self.max_unique_per_batch is not None and self.max_unique_per_batch < 1:
+            raise ValueError(f"{self.name}: max_unique_per_batch must be >= 1 when provided.")
         if self.mode == "fixed" and self.fixed_value is None:
             self.fixed_value = self.expected_optimal
 
     @property
     def is_flexible(self) -> bool:
         return self.mode == "flexible"
+
+    @property
+    def is_numeric(self) -> bool:
+        return self.kind in {"continuous", "integer", "quantized_continuous"}
+
+    def allowed_numeric_values(self) -> np.ndarray | None:
+        """Return explicit/snap levels for quantized numeric parameters."""
+        if self.kind != "quantized_continuous":
+            return None
+        if self.values:
+            vals = []
+            for v in self.values:
+                try:
+                    vals.append(float(v))
+                except Exception:
+                    pass
+            if vals:
+                arr = np.array(vals, dtype=float)
+                return arr[(arr >= float(self.low)) & (arr <= float(self.high))]
+        if self.quantization is not None and float(self.quantization) > 0:
+            q = float(self.quantization)
+            n = int(np.floor((float(self.high) - float(self.low)) / q))
+            arr = float(self.low) + q * np.arange(n + 1)
+            if arr[-1] < float(self.high) - 1e-9:
+                arr = np.r_[arr, float(self.high)]
+            return np.unique(np.round(arr, 12))
+        return None
+
+    def quantize_array(self, x: np.ndarray) -> np.ndarray:
+        """Snap values to allowed quantized levels while preserving numeric ordering."""
+        arr = np.asarray(x, dtype=float)
+        if self.kind != "quantized_continuous":
+            return arr
+        levels = self.allowed_numeric_values()
+        if levels is not None and len(levels):
+            idx = np.abs(arr[:, None] - levels[None, :]).argmin(axis=1)
+            return levels[idx]
+        return arr
 
 
 @dataclass
@@ -115,7 +162,11 @@ class DOEProject:
 
     @property
     def numeric_parameter_names(self) -> list[str]:
-        return [p.name for p in self.parameters if p.kind in {"continuous", "integer"}]
+        return [p.name for p in self.parameters if p.kind in {"continuous", "integer", "quantized_continuous"}]
+
+    @property
+    def hard_to_change_parameters(self) -> list[ParameterSpec]:
+        return [p for p in self.parameters if p.hard_to_change]
 
     @property
     def categorical_parameter_names(self) -> list[str]:
@@ -147,14 +198,14 @@ class DOEProject:
 def default_spri_project() -> DOEProject:
     parameters = [
         ParameterSpec("n_beads", "integer", 0, 10, expected_optimal=5, cost_per_unit=0.00, time_per_unit=0.00, unit="beads", module="lysis"),
-        ParameterSpec("t_hom_s", "continuous", 30, 300, expected_optimal=150, cost_per_unit=0.0, time_per_unit=1 / 60, unit="µL", module="lysis"),
+        ParameterSpec("t_hom_s", "quantized_continuous", 30, 300, expected_optimal=150, cost_per_unit=0.0, time_per_unit=1 / 60, quantization=30, hard_to_change=True, setup_time=2.0, max_unique_per_batch=6, unit="s", module="lysis"),
         ParameterSpec("V_PK_uL", "continuous", 0, 50, expected_optimal=25, cost_per_unit=0.005, time_per_unit=0.0, unit="µL", module="lysis"),
         ParameterSpec("V_water_uL", "continuous", 0, 1500, expected_optimal=300, cost_per_unit=0.0, time_per_unit=0.0, unit="µL", module="lysis"),
         ParameterSpec("V_LB_uL", "continuous", 0, 1500, expected_optimal=700, cost_per_unit=0.0002, time_per_unit=0.0, unit="µL", module="lysis"),
         ParameterSpec("c_NaCl_M", "continuous", 0, 2.5, expected_optimal=0.5, cost_per_unit=0.02, time_per_unit=0.0, unit="M", module="extraction"),
         ParameterSpec("r_bead", "continuous", 0.4, 2.2, expected_optimal=1.2, cost_per_unit=0.04, time_per_unit=0.0, unit="×", module="extraction"),
         ParameterSpec("n_wash", "integer", 0, 3, expected_optimal=2, cost_per_unit=0.01, time_per_unit=1.0, unit="washes", module="extraction"),
-        ParameterSpec("t_dry_s", "continuous", 0, 600, expected_optimal=180, cost_per_unit=0.0, time_per_unit=1 / 60, unit="s", module="extraction"),
+        ParameterSpec("t_dry_s", "quantized_continuous", 0, 600, expected_optimal=180, cost_per_unit=0.0, time_per_unit=1 / 60, quantization=30, hard_to_change=True, setup_time=1.0, max_unique_per_batch=6, unit="s", module="extraction"),
         ParameterSpec("elution_buffer", "categorical", values=["Water", "EB"], expected_optimal="EB", cost_per_unit=0.0, time_per_unit=0.0, unit="", module="elution"),
         ParameterSpec("V_elute_uL", "continuous", 20, 100, expected_optimal=50, cost_per_unit=0.0, time_per_unit=0.0, unit="µL", module="elution"),
     ]
@@ -240,8 +291,11 @@ class GenericCandidateGenerator:
                 continue
             u = U[:, j]
             j += 1
-            if p.kind == "continuous":
-                data[p.name] = float(p.low) + u * (float(p.high) - float(p.low))
+            if p.kind in {"continuous", "quantized_continuous"}:
+                vals = float(p.low) + u * (float(p.high) - float(p.low))
+                if p.kind == "quantized_continuous":
+                    vals = p.quantize_array(vals)
+                data[p.name] = vals
             elif p.kind == "integer":
                 vals = np.floor(float(p.low) + u * (float(p.high) - float(p.low) + 1)).astype(int)
                 data[p.name] = np.clip(vals, int(p.low), int(p.high))
@@ -252,9 +306,23 @@ class GenericCandidateGenerator:
                 data[p.name] = np.array(values, dtype=object)[idx]
         df = pd.DataFrame(data)
         df["protocol_class"] = "candidate"
+        df = self.snap_quantized(df)
         df = self.apply_constraints(df)
         df = self.add_cost_time(df)
         return df.reset_index(drop=True)
+
+    def snap_quantized(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Snap quantized continuous variables in an existing design/results table."""
+        out = df.copy()
+        for p in self.project.parameters:
+            if p.kind == "quantized_continuous" and p.name in out:
+                vals = pd.to_numeric(out[p.name], errors="coerce").to_numpy(float)
+                good = np.isfinite(vals)
+                snapped = vals.copy()
+                if good.any():
+                    snapped[good] = p.quantize_array(vals[good])
+                out[p.name] = snapped
+        return out
 
     def apply_constraints(self, df: pd.DataFrame) -> pd.DataFrame:
         c = self.project.constraints
@@ -294,6 +362,33 @@ class GenericCandidateGenerator:
         out["estimated_total_cost"] = cost
         return out
 
+    def add_batch_cost_time(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Add hard-to-change setup cost/time based on unique levels in a batch.
+
+        Setup burden is reported as batch-level columns and also distributed as
+        `batch_adjusted_total_cost` / `batch_adjusted_time_min` for utility or
+        acquisition penalties.
+        """
+        out = self.add_cost_time(self.snap_quantized(df)).copy()
+        setup_cost = 0.0
+        setup_time = 0.0
+        desc = []
+        for p in self.project.hard_to_change_parameters:
+            if p.name not in out:
+                continue
+            n_unique = int(out[p.name].dropna().nunique())
+            setup_cost += float(p.setup_cost) * n_unique
+            setup_time += float(p.setup_time) * n_unique
+            desc.append(f"{p.name}:{n_unique}")
+            out[f"n_unique_{p.name}"] = n_unique
+        n = max(len(out), 1)
+        out["estimated_batch_setup_cost"] = setup_cost
+        out["estimated_batch_setup_time_min"] = setup_time
+        out["hard_to_change_summary"] = ";".join(desc)
+        out["batch_adjusted_total_cost"] = out["estimated_total_cost"] + setup_cost / n
+        out["batch_adjusted_time_min"] = out["estimated_time_min"] + setup_time / n
+        return out
+
 
 def encode_design_for_xarray(project: DOEProject, df: pd.DataFrame) -> tuple[np.ndarray, dict[str, Any]]:
     mat = np.full((len(df), len(project.parameters)), np.nan, dtype=float)
@@ -323,6 +418,10 @@ def project_to_dataset(project: DOEProject, designs: dict[int, pd.DataFrame] | l
     design_arr = np.full((len(generations), max_n, P), np.nan, dtype=float)
     cost_arr = np.full((len(generations), max_n), np.nan, dtype=float)
     time_arr = np.full((len(generations), max_n), np.nan, dtype=float)
+    batch_cost_arr = np.full((len(generations), max_n), np.nan, dtype=float)
+    batch_time_arr = np.full((len(generations), max_n), np.nan, dtype=float)
+    setup_cost_arr = np.full((len(generations), max_n), np.nan, dtype=float)
+    setup_time_arr = np.full((len(generations), max_n), np.nan, dtype=float)
     utility_arr = np.full((len(generations), max_n), np.nan, dtype=float)
     well_arr = np.full((len(generations), max_n), "", dtype="U16")
     role_arr = np.full((len(generations), max_n), "", dtype="U64")
@@ -334,7 +433,15 @@ def project_to_dataset(project: DOEProject, designs: dict[int, pd.DataFrame] | l
         n = len(df)
         design_arr[gi, :n, :] = enc
         attrs_extra["category_maps"].update(meta["category_maps"])
-        for col, arr in [("estimated_total_cost", cost_arr), ("estimated_time_min", time_arr), ("utility", utility_arr)]:
+        for col, arr in [
+            ("estimated_total_cost", cost_arr),
+            ("estimated_time_min", time_arr),
+            ("batch_adjusted_total_cost", batch_cost_arr),
+            ("batch_adjusted_time_min", batch_time_arr),
+            ("estimated_batch_setup_cost", setup_cost_arr),
+            ("estimated_batch_setup_time_min", setup_time_arr),
+            ("utility", utility_arr),
+        ]:
             if col in df:
                 arr[gi, :n] = pd.to_numeric(df[col], errors="coerce").to_numpy()
         if "well" in df:
@@ -369,6 +476,10 @@ def project_to_dataset(project: DOEProject, designs: dict[int, pd.DataFrame] | l
             "outcome_value": (("generation", "sample", "outcome"), outcome_arr),
             "estimated_total_cost": (("generation", "sample"), cost_arr),
             "estimated_time_min": (("generation", "sample"), time_arr),
+            "batch_adjusted_total_cost": (("generation", "sample"), batch_cost_arr),
+            "batch_adjusted_time_min": (("generation", "sample"), batch_time_arr),
+            "estimated_batch_setup_cost": (("generation", "sample"), setup_cost_arr),
+            "estimated_batch_setup_time_min": (("generation", "sample"), setup_time_arr),
             "utility": (("generation", "sample"), utility_arr),
             "well": (("generation", "sample"), well_arr),
             "batch_role": (("generation", "sample"), role_arr),

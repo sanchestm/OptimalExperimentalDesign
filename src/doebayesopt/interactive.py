@@ -26,7 +26,9 @@ from .ml_models import ModelDiagnostics
 
 PARAMETER_COLUMNS = [
     "name", "module", "kind", "mode", "low", "high", "values", "fixed_value",
-    "expected_optimal", "cost_per_unit", "time_per_unit", "unit", "description",
+    "expected_optimal", "cost_per_unit", "time_per_unit", "quantization",
+    "hard_to_change", "setup_cost", "setup_time", "max_unique_per_batch",
+    "unit", "description",
 ]
 OUTCOME_COLUMNS = ["name", "direction", "default_weight", "required", "unit", "description"]
 UTILITY_COLUMNS = ["outcome", "weight", "transform", "threshold"]
@@ -34,7 +36,9 @@ UTILITY_COLUMNS = ["outcome", "weight", "transform", "threshold"]
 COLUMN_WIDTHS = {
     "name": "170px", "module": "110px", "kind": "115px", "mode": "115px", "low": "90px",
     "high": "90px", "values": "190px", "fixed_value": "110px", "expected_optimal": "125px",
-    "cost_per_unit": "115px", "time_per_unit": "115px", "unit": "80px", "description": "260px",
+    "cost_per_unit": "115px", "time_per_unit": "115px", "quantization": "110px",
+    "hard_to_change": "125px", "setup_cost": "105px", "setup_time": "105px",
+    "max_unique_per_batch": "160px", "unit": "80px", "description": "260px",
     "direction": "115px", "default_weight": "115px", "required": "80px", "outcome": "170px",
     "weight": "90px", "transform": "115px", "threshold": "100px",
 }
@@ -216,15 +220,34 @@ def project_from_tables(name: str, description: str, batch_size: int, n_generati
             continue
         kind = str(r.get("kind", "continuous") or "continuous").strip() or "continuous"
         mode = str(r.get("mode", "flexible") or "flexible").strip() or "flexible"
+        raw_values = "" if _is_blank(r.get("values")) else str(r.get("values"))
+        values = [v.strip() for v in raw_values.split(",") if v.strip()] or None
         if kind == "categorical":
-            raw = "" if _is_blank(r.get("values")) else str(r.get("values"))
-            values = [v.strip() for v in raw.split(",") if v.strip()]
             low = high = None
         else:
-            values = None
             low = _to_float(r.get("low"), default=None, field=f"{r.get('name')}.low")
             high = _to_float(r.get("high"), default=None, field=f"{r.get('name')}.high")
-        params.append(ParameterSpec(name=str(r["name"]).strip(), module=str(r.get("module", "protocol") or "protocol").strip() or "protocol", kind=kind, mode=mode, low=low, high=high, values=values, fixed_value=_parse_value(r.get("fixed_value")), expected_optimal=_parse_value(r.get("expected_optimal")), cost_per_unit=_to_float(r.get("cost_per_unit"), default=0.0), time_per_unit=_to_float(r.get("time_per_unit"), default=0.0), unit="" if _is_blank(r.get("unit")) else str(r.get("unit")), description="" if _is_blank(r.get("description")) else str(r.get("description"))))
+        max_unique = _to_float(r.get("max_unique_per_batch"), default=None, field=f"{r.get('name')}.max_unique_per_batch")
+        params.append(ParameterSpec(
+            name=str(r["name"]).strip(),
+            module=str(r.get("module", "protocol") or "protocol").strip() or "protocol",
+            kind=kind,
+            mode=mode,
+            low=low,
+            high=high,
+            values=values,
+            fixed_value=_parse_value(r.get("fixed_value")),
+            expected_optimal=_parse_value(r.get("expected_optimal")),
+            cost_per_unit=_to_float(r.get("cost_per_unit"), default=0.0),
+            time_per_unit=_to_float(r.get("time_per_unit"), default=0.0),
+            quantization=_to_float(r.get("quantization"), default=None, field=f"{r.get('name')}.quantization"),
+            hard_to_change=_to_bool(r.get("hard_to_change", False)),
+            setup_cost=_to_float(r.get("setup_cost"), default=0.0, field=f"{r.get('name')}.setup_cost"),
+            setup_time=_to_float(r.get("setup_time"), default=0.0, field=f"{r.get('name')}.setup_time"),
+            max_unique_per_batch=None if max_unique is None else int(max_unique),
+            unit="" if _is_blank(r.get("unit")) else str(r.get("unit")),
+            description="" if _is_blank(r.get("description")) else str(r.get("description")),
+        ))
     outcomes = []
     outcome_table = outcome_table.copy().fillna("")
     for _, r in outcome_table.iterrows():
@@ -407,7 +430,7 @@ class SPRIDOEWidgetsApp:
         self.random_state = W.IntText(value=self.project.random_state, description="Seed")
         self.output_dir = W.Text(value=f"doebayesopt_outputs/{self._slug(self.project.name)}", description="Output folder", layout=W.Layout(width="80%"))
         self.autosave = W.Checkbox(value=True, description="Auto-save after each action", indent=False, layout=W.Layout(width="260px"))
-        self.param_table = EditableDataFrameTable(ptab, PARAMETER_COLUMNS, title="Parameters: editable boundaries, fixed/flexible settings, expected optima, cost, and time")
+        self.param_table = EditableDataFrameTable(ptab, PARAMETER_COLUMNS, title="Parameters: boundaries, quantization, hard-to-change setup costs, expected optima, cost, and time")
         self.outcome_table = EditableDataFrameTable(otab, OUTCOME_COLUMNS, title="Outcomes: editable assay/readout definitions")
         self.utility_table = EditableDataFrameTable(utab, UTILITY_COLUMNS, title="Utility terms: editable weights and transforms")
         self.interaction_table = InteractionMatrixWidget(self.project.parameter_names, self.project.interaction_terms)
@@ -457,7 +480,7 @@ class SPRIDOEWidgetsApp:
             W.HBox([self.batch_size, self.n_generations, self.pool_size, self.n_exploratory, self.random_state]),
             W.HBox([self.output_dir, self.autosave]),
             W.HTML("<i>Outputs are saved under the selected folder. Relative file paths are resolved inside that folder.</i>"),
-            W.HTML("<b>1. Parameters</b>: edit boundaries, fixed/flexible mode, expected optima, and cost/time slopes directly in the table."), self.param_table.widget,
+            W.HTML("<b>1. Parameters</b>: edit boundaries, quantized/continuous mode, hard-to-change batch settings, expected optima, and cost/time slopes directly in the table."), self.param_table.widget,
             W.HTML("<b>2. Interaction terms</b>: choose pairwise interactions to display and carry in the staged model specification."), self.interaction_table.widget,
             W.HTML("<b>3. Outcomes</b>: assays/readouts. Missing values in results are allowed."), self.outcome_table.widget,
             W.HTML("<b>4. Utility function</b>: examples are identity, log1p, negative, penalty_low. Use negative weights for penalties."), self.utility_table.widget,
